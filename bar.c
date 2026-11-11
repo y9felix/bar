@@ -5,7 +5,6 @@
 #include <linux/netlink.h>
 #include <math.h>
 #include <poll.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -24,10 +23,18 @@
 #include "config.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
-
 #ifndef VERSION
 #define VERSION "1.0"
 #endif
+
+struct status {
+	int bright;
+	int vol;
+	int bat;
+	int mute;
+	int chg;
+	char time[32];
+};
 
 static void arm_timer(int enable);
 static void blend_pixel(int x, int y, uint32_t c, int a);
@@ -40,11 +47,13 @@ static void draw(void);
 static void draw_arc(double cx, double cy, double r, int arc, uint32_t c, double th);
 static void draw_backlight(int x, int y, uint32_t c);
 static void draw_battery(int x, int y, uint32_t c);
+static void draw_clock(int x, int y, uint32_t c);
 static void draw_line(double x0, double y0, double x1, double y1, uint32_t c, double th);
 static void draw_text(int *x, int y, int isz, uint32_t c, const char *fmt, ...);
 static void draw_volume(int x, int y, uint32_t c);
 static void ls_cfg(void *d, struct zwlr_layer_surface_v1 *s, uint32_t serial, uint32_t w, uint32_t h);
 static void ls_closed(void *d, struct zwlr_layer_surface_v1 *s);
+static void pack_be32(uint8_t *p, uint32_t val);
 static int point_in_poly(double px, double py, const double pts[][2]);
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value);
 static void ptr_btn(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
@@ -71,23 +80,24 @@ static void usage(void);
 
 const struct wl_interface xdg_popup_interface;
 
-static const double bolt[][2] = {
+static const uint32_t anchors[] = {
+	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
+	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
+	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
+};
+static const char *corners[] = { "tl", "tr", "bl", "br" };
+static const double bolt[6][2] = {
 	{ 13.41, 5.56 }, { 6.90, 10.44 }, { 10.26, 10.44 },
 	{ 9.21, 14.44 }, { 15.30, 9.33 }, { 11.94, 9.33 }
 };
-static const double spk[][2] = {
+static const double spk[6][2] = {
 	{ 1.2, 7.6 }, { 4.2, 7.6 }, { 7.2, 3.6 },
 	{ 7.2, 16.4 }, { 4.2, 12.4 }, { 1.2, 12.4 }
 };
 static const double subpix[4][2] = {
 	{ 0.25, 0.25 }, { 0.75, 0.25 },
 	{ 0.25, 0.75 }, { 0.75, 0.75 }
-};
-static const uint32_t anchors[] = {
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
 };
 static const uint8_t font_data[95][120] = {
 	{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
@@ -226,12 +236,7 @@ static int selected_corner;
 static int opt_autohide;
 static int visible;
 static int configured;
-static int cur_bright = -1;
-static int cur_vol = -1;
-static int cur_bat = -1;
-static int cur_mute = -1;
-static int cur_chg = -1;
-static char cur_time[32];
+static struct status cur = { -1, -1, -1, -1, -1, "" };
 static char *argv0;
 static volatile sig_atomic_t running = 1;
 
@@ -244,9 +249,18 @@ arm_timer(int enable)
 	if (timer_fd < 0)
 		return;
 	memset(&its, 0, sizeof(its));
-	its.it_interval.tv_sec = enable;
-	if (enable && clock_gettime(CLOCK_REALTIME, &ts) == 0)
-		its.it_value.tv_nsec = 1000000000L - ts.tv_nsec;
+	if (enable) {
+		its.it_interval.tv_sec = 1;
+		if (clock_gettime(CLOCK_REALTIME, &ts) < 0) {
+			its.it_value.tv_sec = 1;
+		} else {
+			its.it_value.tv_nsec = 1000000000L - ts.tv_nsec;
+			if (its.it_value.tv_nsec >= 1000000000L) {
+				its.it_value.tv_sec = 1;
+				its.it_value.tv_nsec = 0;
+			}
+		}
+	}
 	timerfd_settime(timer_fd, 0, &its, NULL);
 }
 
@@ -294,7 +308,7 @@ cleanup(void)
 	if (buf)
 		wl_buffer_destroy(buf);
 	if (pixel_data && pixel_data != MAP_FAILED)
-		munmap(pixel_data, (size_t)bar_width * 4 * bar_height);
+		munmap(pixel_data, (size_t)bar_width * bar_height * sizeof(*pixel_data));
 	if (ptr)
 		wl_pointer_destroy(ptr);
 	if (seat)
@@ -362,7 +376,7 @@ draw(void)
 	if (!configured || !pixel_data || !surf || !ls)
 		return;
 	if (opt_autohide && !visible) {
-		memset(pixel_data, 0, (size_t)bar_width * 4 * bar_height);
+		memset(pixel_data, 0, (size_t)bar_width * bar_height * sizeof(*pixel_data));
 	} else {
 		p = pixel_data;
 		for (i = 0; i < bar_width * bar_height; i++)
@@ -373,19 +387,17 @@ draw(void)
 		x = padding_x;
 
 		draw_backlight(x, icon_y, color_fg);
-		draw_text(&x, text_y, icon_size, color_fg, "%d%%", cur_bright);
+		draw_text(&x, text_y, icon_size, color_fg, "%d%%", cur.bright);
 
-		c = cur_mute ? color_disabled : color_fg;
+		c = cur.mute ? color_disabled : color_fg;
 		draw_volume(x, icon_y, c);
-		draw_text(&x, text_y, icon_size, c, "%d%%", cur_vol);
+		draw_text(&x, text_y, icon_size, c, "%d%%", cur.vol);
 
 		draw_battery(x, icon_y, color_fg);
-		draw_text(&x, text_y, (int)(1.25 * icon_size + 0.5), color_fg, "%d%%", cur_bat);
+		draw_text(&x, text_y, (icon_size * 5) / 4, color_fg, "%d%%", cur.bat);
 
-		draw_arc(x + 10.0, icon_y + 10.0, 6.8, 0, color_fg, 1.6);
-		draw_line(x + 10.0, icon_y + 10.0, x + 10.0, icon_y + 5.6, color_fg, 1.6);
-		draw_line(x + 10.0, icon_y + 10.0, x + 13.2, icon_y + 11.6, color_fg, 1.6);
-		draw_text(&x, text_y, icon_size, color_fg, "%s", cur_time);
+		draw_clock(x, icon_y, color_fg);
+		draw_text(&x, text_y, icon_size, color_fg, "%s", cur.time);
 	}
 	wl_surface_damage(surf, 0, 0, bar_width, bar_height);
 	wl_surface_attach(surf, buf, 0, 0);
@@ -418,12 +430,12 @@ draw_backlight(int x, int y, uint32_t c)
 	int lvl, px, py;
 
 	draw_arc(x + 10.0, y + 10.0, 6.8, 0, c, 1.7);
-	if (cur_bright <= 0)
+	if (cur.bright <= 0)
 		lvl = 0;
-	else if (cur_bright >= 100)
+	else if (cur.bright >= 100)
 		lvl = 6;
 	else
-		lvl = (cur_bright * 6 + 50) / 100;
+		lvl = (cur.bright * 6 + 50) / 100;
 
 	if (lvl <= 0)
 		return;
@@ -450,7 +462,7 @@ draw_battery(int x, int y, uint32_t c)
 	double bx1, d;
 	int hits, in_bolt, in_fill, px, py, s;
 
-	bx1 = x + 2.0 + 0.182 * fmin(fmax(cur_bat, 0.0), 100.0);
+	bx1 = x + 2.0 + 0.182 * fmin(fmax(cur.bat, 0.0), 100.0);
 	for (py = y + 2; py <= y + 18; py++) {
 		for (px = x; px <= x + 25; px++) {
 			d = box_dist(px + 0.5, py + 0.5, x + 11.1, y + 10.0, 8.7, 4.6, 1.6);
@@ -459,19 +471,27 @@ draw_battery(int x, int y, uint32_t c)
 			d = box_dist(px + 0.5, py + 0.5, x + 23.5, y + 10.0, 0.5, 1.4, 0.6);
 			blend_pixel(px, py, c, (0.5 - d) * 255.0);
 
-			if (px < x + 2 || px > x + 20 || py < y + 5 || py > y + 14 || (bx1 <= x + 2.0 && !cur_chg))
+			if (px < x + 2 || px > x + 20 || py < y + 5 || py > y + 14 || (bx1 <= x + 2.0 && !cur.chg))
 				continue;
 
 			hits = 0;
 			for (s = 0; s < 4; s++) {
 				in_fill = px + subpix[s][0] <= bx1;
-				in_bolt = cur_chg && point_in_poly(px + subpix[s][0] - x, py + subpix[s][1] - y, bolt);
+				in_bolt = cur.chg && point_in_poly(px + subpix[s][0] - x, py + subpix[s][1] - y, bolt);
 				if (in_fill != in_bolt)
 					hits++;
 			}
 			blend_pixel(px, py, c, hits * 64);
 		}
 	}
+}
+
+static void
+draw_clock(int x, int y, uint32_t c)
+{
+	draw_arc(x + 10.0, y + 10.0, 6.8, 0, c, 1.6);
+	draw_line(x + 10.0, y + 10.0, x + 10.0, y + 5.6, c, 1.6);
+	draw_line(x + 10.0, y + 10.0, x + 13.2, y + 11.6, c, 1.6);
 }
 
 static void
@@ -499,7 +519,7 @@ draw_text(int *x, int y, int isz, uint32_t c, const char *fmt, ...)
 	va_list ap;
 	char *p;
 	char s[32];
-	int ch, i;
+	int ch, col, r;
 
 	*x += isz + icon_spacing;
 	va_start(ap, fmt);
@@ -512,8 +532,9 @@ draw_text(int *x, int y, int isz, uint32_t c, const char *fmt, ...)
 			ch -= 32;
 		else
 			ch = 0;
-		for (i = 0; i < font_width * font_height; i++)
-			blend_pixel(*x + i % font_width, y + i / font_width, c, font_data[ch][i]);
+		for (r = 0; r < font_height; r++)
+			for (col = 0; col < font_width; col++)
+				blend_pixel(*x + col, y + r, c, font_data[ch][r * font_width + col]);
 		*x += font_width;
 	}
 	*x += spacing;
@@ -535,18 +556,18 @@ draw_volume(int x, int y, uint32_t c)
 		}
 	}
 
-	if (cur_mute) {
+	if (cur.mute) {
 		draw_line(x + 10.4, y + 7.2, x + 15.6, y + 12.8, c, 1.6);
 		draw_line(x + 15.6, y + 7.2, x + 10.4, y + 12.8, c, 1.6);
 		return;
 	}
 
-	if (cur_vol <= 0)
+	if (cur.vol <= 0)
 		lvl = 0;
-	else if (cur_vol >= 100)
+	else if (cur.vol >= 100)
 		lvl = 4;
 	else
-		lvl = (cur_vol * 4 + 50) / 100;
+		lvl = (cur.vol * 4 + 50) / 100;
 
 	for (i = 0; i < 4; i++) {
 		th = (i < lvl) ? 1.7 : 0.6;
@@ -577,6 +598,15 @@ ls_closed(void *d, struct zwlr_layer_surface_v1 *s)
 	(void)d;
 	(void)s;
 	destroy_surface();
+}
+
+static void
+pack_be32(uint8_t *p, uint32_t val)
+{
+	p[0] = (val >> 24) & 0xff;
+	p[1] = (val >> 16) & 0xff;
+	p[2] = (val >> 8) & 0xff;
+	p[3] = val & 0xff;
 }
 
 static int
@@ -653,7 +683,6 @@ pulse_connect(void)
 {
 	struct sockaddr_un sa;
 	struct timeval tv;
-	struct passwd *pw;
 	const char *home, *rundir;
 	uint8_t body[266], resp[1024];
 	char path[256];
@@ -669,13 +698,7 @@ pulse_connect(void)
 	body[5] = 'x';
 	body[8] = 1;
 
-	home = getenv("HOME");
-	if (!home) {
-		pw = getpwuid(getuid());
-		if (pw)
-			home = pw->pw_dir;
-	}
-	if (!home)
+	if (!(home = getenv("HOME")))
 		return -1;
 
 	snprintf(path, sizeof(path), "%s/.config/pulse/cookie", home);
@@ -727,27 +750,20 @@ pulse_disconnect(void)
 static int
 pulse_req(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp, size_t rlen)
 {
-	uint8_t buf[512];
-	size_t len;
+	uint8_t buf[512], dummy[64];
+	size_t chunk, len, rem, to_read;
 	uint32_t tag;
 
 	tag = pulse_tag;
 	pulse_tag++;
 
 	memset(buf, 0, 30);
-	buf[2] = (blen + 10) >> 8;
-	buf[3] = (blen + 10) & 0xff;
+	pack_be32(buf, blen + 10);
 	memset(buf + 4, 0xff, 4);
 	buf[20] = 'L';
-	buf[21] = cmd >> 24;
-	buf[22] = cmd >> 16;
-	buf[23] = cmd >> 8;
-	buf[24] = cmd & 0xff;
+	pack_be32(buf + 21, cmd);
 	buf[25] = 'L';
-	buf[26] = tag >> 24;
-	buf[27] = tag >> 16;
-	buf[28] = tag >> 8;
-	buf[29] = tag & 0xff;
+	pack_be32(buf + 26, tag);
 
 	if (blen > 0)
 		memcpy(buf + 30, b, blen);
@@ -759,11 +775,21 @@ pulse_req(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp, size_t rle
 		if (recv_buf(resp, 20) < 0)
 			return -1;
 		len = unpack_be32(resp);
-		if (recv_buf(resp, len < rlen ? len : rlen) < 0)
+		to_read = len < rlen ? len : rlen;
+		if (recv_buf(resp, to_read) < 0)
 			return -1;
+		if (len > to_read) {
+			rem = len - to_read;
+			while (rem > 0) {
+				chunk = rem < sizeof(dummy) ? rem : sizeof(dummy);
+				if (recv_buf(dummy, chunk) < 0)
+					return -1;
+				rem -= chunk;
+			}
+		}
 		if (len >= 10 && resp[0] == 'L' && resp[5] == 'L' && unpack_be32(resp + 6) == tag) {
 			if (unpack_be32(resp + 1) == 2)
-				return (int)(len < rlen ? len : rlen);
+				return (int)to_read;
 			return -1;
 		}
 	}
@@ -781,14 +807,15 @@ read_sysfs(const char *base, const char *entry)
 	if ((fd = open(p, O_RDONLY)) < 0)
 		return -1;
 
-	n = read(fd, b, sizeof(b) - 1);
+	while ((n = read(fd, b, sizeof(b) - 1)) < 0 && errno == EINTR)
+		continue;
 	close(fd);
 	if (n <= 0)
 		return -1;
 
 	b[n] = '\0';
-	if (b[0] == 'C')
-		return 'C';
+	if (b[0] < '0' || b[0] > '9')
+		return (unsigned char)b[0];
 	errno = 0;
 	val = strtol(b, &end, 10);
 	if (errno || end == b)
@@ -923,7 +950,7 @@ setup(void)
 	if (!comp || !shm || !shell)
 		die("missing wayland globals");
 
-	sz = (size_t)bar_width * 4 * bar_height;
+	sz = (size_t)bar_width * bar_height * sizeof(*pixel_data);
 	if ((fd = memfd_create("bar", MFD_CLOEXEC)) < 0)
 		die("memfd_create:");
 
@@ -971,10 +998,10 @@ update_clock(void)
 
 	t = time(NULL);
 	strftime(b, sizeof(b), time_format, localtime(&t));
-	if (!strcmp(b, cur_time))
+	if (!strcmp(b, cur.time))
 		return 0;
 
-	strcpy(cur_time, b);
+	strcpy(cur.time, b);
 	return 1;
 }
 
@@ -991,16 +1018,12 @@ update_input_region(void)
 		return;
 
 	if (opt_autohide && !visible) {
+		hx = 0;
+		hy = 0;
 		if (selected_corner == CORNER_TOP_RIGHT || selected_corner == CORNER_BOTTOM_RIGHT)
 			hx = bar_width - hotspot_size;
-		else
-			hx = 0;
-
 		if (selected_corner == CORNER_BOTTOM_LEFT || selected_corner == CORNER_BOTTOM_RIGHT)
 			hy = bar_height - hotspot_size;
-		else
-			hy = 0;
-
 		hw = hotspot_size;
 		hh = hotspot_size;
 	} else {
@@ -1018,26 +1041,26 @@ update_input_region(void)
 static int
 update_sysfs(void)
 {
-	int b, c, cur, max, v;
+	int b, c, cur_b, max_b, v;
 
 	b = read_sysfs(battery_path, "capacity");
 	if (b < 0)
 		b = 0;
 	c = read_sysfs(battery_path, "status") == 'C';
 
-	cur = read_sysfs(backlight_path, "brightness");
-	max = read_sysfs(backlight_path, "max_brightness");
-	if (cur < 0 || max <= 0)
+	cur_b = read_sysfs(backlight_path, "brightness");
+	max_b = read_sysfs(backlight_path, "max_brightness");
+	if (cur_b < 0 || max_b <= 0)
 		v = 0;
 	else
-		v = (cur * 100 + max / 2) / max;
+		v = (cur_b * 100 + max_b / 2) / max_b;
 
-	if (v == cur_bright && b == cur_bat && c == cur_chg)
+	if (v == cur.bright && b == cur.bat && c == cur.chg)
 		return 0;
 
-	cur_bright = v;
-	cur_bat = b;
-	cur_chg = c;
+	cur.bright = v;
+	cur.bat = b;
+	cur.chg = c;
 	return 1;
 }
 
@@ -1061,19 +1084,23 @@ update_volume(void)
 	for (v_idx = 0; v_idx < len - 10; v_idx++) {
 		if (resp[v_idx] == 'v') {
 			chans = resp[v_idx + 1];
+			if (chans < 1 || chans > 8 || v_idx + 2 + 4 * chans >= len)
+				continue;
+			if (resp[v_idx + 2 + 4 * chans] != '0' && resp[v_idx + 2 + 4 * chans] != '1')
+				continue;
 			v = (unpack_be32(resp + v_idx + 2) * 100 + 32768) / 65536;
 			if (v > 100)
 				v = 100;
-			mute = v_idx + 2 + 4 * chans < len && resp[v_idx + 2 + 4 * chans] == '1';
+			mute = resp[v_idx + 2 + 4 * chans] == '1';
 			break;
 		}
 	}
 
-	if (v < 0 || (v == cur_vol && mute == cur_mute))
+	if (v < 0 || (v == cur.vol && mute == cur.mute))
 		return 0;
 
-	cur_vol = v;
-	cur_mute = mute;
+	cur.vol = v;
+	cur.mute = mute;
 	return 1;
 }
 
@@ -1099,17 +1126,13 @@ main(int argc, char *argv[])
 	while ((opt = getopt(argc, argv, "c:nhv")) != -1) {
 		switch (opt) {
 		case 'c':
-			if (optarg[0] >= '0' && optarg[0] <= '3' && optarg[1] == '\0')
-				selected_corner = optarg[0] - '0';
-			else if (!strcmp(optarg, "tl"))
-				selected_corner = CORNER_TOP_LEFT;
-			else if (!strcmp(optarg, "tr"))
-				selected_corner = CORNER_TOP_RIGHT;
-			else if (!strcmp(optarg, "bl"))
-				selected_corner = CORNER_BOTTOM_LEFT;
-			else if (!strcmp(optarg, "br"))
-				selected_corner = CORNER_BOTTOM_RIGHT;
-			else
+			for (i = 0; i < 4; i++) {
+				if (!strcmp(optarg, corners[i]) || (optarg[0] == '0' + i && !optarg[1])) {
+					selected_corner = i;
+					break;
+				}
+			}
+			if (i == 4)
 				die("invalid corner: %s", optarg);
 			break;
 		case 'n':
