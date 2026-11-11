@@ -777,6 +777,7 @@ pulsereq(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp,
 {
 	uint8_t buf[512], dummy[64];
 	size_t chunk, len, rem, toread;
+	ssize_t n;
 	uint32_t tag;
 
 	tag = pulsetag;
@@ -793,7 +794,10 @@ pulsereq(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp,
 	if (blen > 0)
 		memcpy(buf + 30, b, blen);
 
-	if (send(pulsefd, buf, 30 + blen, MSG_NOSIGNAL) != (ssize_t)(30 + blen))
+	while ((n = send(pulsefd, buf, 30 + blen, MSG_NOSIGNAL)) < 0 &&
+	    errno == EINTR)
+		continue;
+	if (n != (ssize_t)(30 + blen))
 		return -1;
 
 	for (;;) {
@@ -1155,6 +1159,7 @@ int
 main(int argc, char *argv[])
 {
 	struct pollfd pfds[4];
+	ssize_t n;
 	uint64_t exp;
 	char nlk[512];
 	int dirty, i, opt;
@@ -1207,7 +1212,7 @@ main(int argc, char *argv[])
 
 	while (running) {
 		createsurface();
-		dirty = pulsefd < 0 ? updatevolume() : 0;
+		dirty = 0;
 		pfds[3].fd = pulsefd;
 
 		while (wl_display_prepare_read(dpy) < 0)
@@ -1229,9 +1234,15 @@ main(int argc, char *argv[])
 		if (wl_display_dispatch_pending(dpy) < 0)
 			break;
 
-		if ((pfds[1].revents & POLLIN) &&
-		    read(timerfd, &exp, sizeof(exp)) > 0 && updateclock())
-			dirty = 1;
+		if (pfds[1].revents & POLLIN) {
+			while ((n = read(timerfd, &exp, sizeof(exp))) < 0 &&
+			    errno == EINTR)
+				continue;
+			if (n > 0 && updateclock())
+				dirty = 1;
+			if (pulsefd < 0 && updatevolume())
+				dirty = 1;
+		}
 
 		if (pfds[2].revents & POLLIN) {
 			while (recv(netlinkfd, nlk, sizeof(nlk), 0) > 0)
