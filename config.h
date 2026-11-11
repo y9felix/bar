@@ -5,23 +5,23 @@ enum {
 	CORNER_BOTTOM_RIGHT
 };
 
-static const int corner       = CORNER_BOTTOM_RIGHT;
-static const int autohide     = 1;
-static const int hotspot_size = 12;
-static const int bar_width    = 350;
-static const int bar_height   = 25;
-static const int icon_size    = 20;
-static const int icon_spacing = 6;
-static const int padding_x    = 5;
-static const int spacing      = 28;
-static const int font_width   = 8;
-static const int font_height  = 15;
+#define CORNER         CORNER_BOTTOM_RIGHT
+#define AUTOHIDE       1
+#define HOTSPOT_SIZE   12
+#define BAR_WIDTH      350
+#define BAR_HEIGHT     25
+#define ICON_SIZE      20
+#define ICON_SPACING   6
+#define PADDING_X      5
+#define SPACING        28
+#define FONT_WIDTH     8
+#define FONT_HEIGHT    15
 
-static const uint32_t color_bg       = 0xff000000;
-static const uint32_t color_fg       = 0xffffffff;
-static const uint32_t color_disabled = 0xff666666;
+#define COLOR_BG       0xff000000
+#define COLOR_FG       0xffffffff
+#define COLOR_DISABLED 0xff666666
 
-static const char *backlight_path = "/sys/class/backlight/intel_backlight";
-static const char *battery_path   = "/sys/class/power_supply/BAT0";
-static const char *pulse_path     = "/run/user/%u/pulse/native";
-static const char *time_format    = "%H:%M:%S";
+#define BACKLIGHT_PATH "/sys/class/backlight/intel_backlight"
+#define BATTERY_PATH   "/sys/class/power_supply/BAT0"
+#define PULSE_PATH     "/run/user/%u/pulse/native"
+#define TIME_FORMAT    "%H:%M:%S"
