@@ -89,15 +89,13 @@ static int updatesysfs(void);
 static int updatevolume(void);
 static void usage(void);
 
-const struct wl_interface xdg_popup_interface;
-
 static const uint32_t anchors[] = {
 	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
 	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
 	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
 	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
 };
-static const char *corners[] = { "tl", "tr", "bl", "br" };
+static const char *const corners[] = { "tl", "tr", "bl", "br" };
 static const double bolt[6][2] = {
 	{ 13.41, 5.56 }, { 6.90, 10.44 }, { 10.26, 10.44 },
 	{ 9.21, 14.44 }, { 15.30, 9.33 }, { 11.94, 9.33 }
@@ -225,6 +223,7 @@ static const struct wl_registry_listener regl = {
 	.global = regglob,
 	.global_remove = regremove
 };
+const struct wl_interface xdg_popup_interface;
 
 static struct wl_display *dpy;
 static struct wl_compositor *comp;
@@ -278,7 +277,7 @@ static void
 blendpixel(int x, int y, uint32_t c, int a)
 {
 	uint32_t *p;
-	uint32_t bg, fa, ia;
+	uint32_t bg, fa, ia, out;
 	int s;
 
 	if (x < 0 || x >= BAR_WIDTH || y < 0 || y >= BAR_HEIGHT || a <= 0)
@@ -290,10 +289,11 @@ blendpixel(int x, int y, uint32_t c, int a)
 	} else if (fa > 0) {
 		bg = *p;
 		ia = 255 - fa;
-		*p = 0;
+		out = 0;
 		for (s = 0; s < 32; s += 8)
-			*p |= (uint32_t)((((c >> s) & 0xff) * fa +
+			out |= (uint32_t)((((c >> s) & 0xff) * fa +
 			    ((bg >> s) & 0xff) * ia) / 255) << s;
+		*p = out;
 	}
 }
 
@@ -705,7 +705,7 @@ pulseconnect(void)
 	const char *home, *rundir;
 	uint8_t body[266], resp[1024];
 	char path[256];
-	int cfd;
+	int cfd, n;
 
 	pulsedisconnect();
 
@@ -713,9 +713,9 @@ pulseconnect(void)
 	tv.tv_usec = 250000;
 	memset(body, 0, sizeof(body));
 	body[0] = 'L';
-	body[4] = 35;
+	packbe32(body + 1, 35);
 	body[5] = 'x';
-	body[8] = 1;
+	packbe32(body + 6, 256);
 
 	if (!(home = getenv("HOME")))
 		return -1;
@@ -743,11 +743,11 @@ pulseconnect(void)
 	if ((cfd = open(path, O_RDONLY)) < 0)
 		goto disconnect;
 
-	if (read(cfd, body + 10, 256) != 256) {
-		close(cfd);
-		goto disconnect;
-	}
+	while ((n = read(cfd, body + 10, 256)) < 0 && errno == EINTR)
+		continue;
 	close(cfd);
+	if (n != 256)
+		goto disconnect;
 
 	if (pulsereq(8, body, sizeof(body), resp, sizeof(resp)) < 0 ||
 	    pulsereq(9,
@@ -1025,11 +1025,13 @@ unpackbe32(const uint8_t *p)
 static int
 updateclock(void)
 {
+	struct tm tm;
 	char b[32];
 	time_t t;
 
 	t = time(NULL);
-	strftime(b, sizeof(b), TIME_FORMAT, localtime(&t));
+	if (!localtime_r(&t, &tm) || !strftime(b, sizeof(b), TIME_FORMAT, &tm))
+		return 0;
 	if (!strcmp(b, cur.time))
 		return 0;
 
@@ -1125,7 +1127,8 @@ updatevolume(void)
 			if (resp[vidx + 2 + 4 * chans] != '0' &&
 			    resp[vidx + 2 + 4 * chans] != '1')
 				continue;
-			v = (unpackbe32(resp + vidx + 2) * 100 + 32768) / 65536;
+			v = (int)(((uint64_t)unpackbe32(resp + vidx + 2) * 100 +
+			    32768) / 65536);
 			if (v > 100)
 				v = 100;
 			mute = resp[vidx + 2 + 4 * chans] == '1';
@@ -1144,7 +1147,7 @@ updatevolume(void)
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: %s [-c corner] [-h] [-n] [-v]\n", argv0);
+	fprintf(stderr, "usage: %s [-hnv] [-c corner]\n", argv0);
 	exit(1);
 }
 
@@ -1181,6 +1184,7 @@ main(int argc, char *argv[])
 		case 'v':
 			puts("bar-" VERSION);
 			return 0;
+		case 'h':
 		default:
 			usage();
 		}
