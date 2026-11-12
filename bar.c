@@ -156,6 +156,7 @@ static const uint8_t fontdata[95][120] = {
 const struct wl_interface xdg_popup_interface;
 
 static struct wl_display *dpy;
+static struct wl_registry *reg;
 static struct wl_compositor *comp;
 static struct wl_shm *shm;
 static struct zwlr_layer_shell_v1 *shell;
@@ -237,6 +238,31 @@ pointinpoly(double px, double py, const double pts[][2])
 	return c;
 }
 
+static int
+polyalpha(double ox, double oy, const double pts[][2])
+{
+	int hits, s;
+
+	hits = 0;
+	for (s = 0; s < 4; s++)
+		hits += pointinpoly(ox + subpix[s][0], oy + subpix[s][1], pts);
+	return hits * 64;
+}
+
+static int
+batfill(int x, int y, int px, int py, double bx1, int chg)
+{
+	int hits, inbolt, infill, s;
+
+	hits = 0;
+	for (s = 0; s < 4; s++) {
+		infill = px + subpix[s][0] <= bx1;
+		inbolt = chg && pointinpoly(px + subpix[s][0] - x, py + subpix[s][1] - y, bolt);
+		hits += (infill != inbolt);
+	}
+	return hits * 64;
+}
+
 static void
 blendpixel(int x, int y, uint32_t c, int a)
 {
@@ -299,18 +325,18 @@ drawarc(double cx, double cy, double r, int arc, uint32_t c, double th)
 }
 
 static void
-drawbacklight(int x, int y, uint32_t c)
+drawbacklight(int x, int y, int bright, uint32_t c)
 {
 	double ax, d, dx, dy, w;
 	int lvl, px, py;
 
 	drawarc(x + 10.0, y + 10.0, 6.8, 0, c, 1.7);
-	if (cur.bright <= 0)
+	if (bright <= 0)
 		lvl = 0;
-	else if (cur.bright >= 100)
+	else if (bright >= 100)
 		lvl = 6;
 	else
-		lvl = (cur.bright * 6 + 50) / 100;
+		lvl = (bright * 6 + 50) / 100;
 
 	if (lvl <= 0)
 		return;
@@ -332,31 +358,24 @@ drawbacklight(int x, int y, uint32_t c)
 }
 
 static void
-drawbattery(int x, int y, uint32_t c)
+drawbattery(int x, int y, int bat, int chg, uint32_t c)
 {
 	double bx1, d;
-	int hits, inbolt, infill, px, py, s;
+	int a, px, py;
 
-	bx1 = x + 2.0 + 0.182 * fmin(fmax(cur.bat, 0.0), 100.0);
+	bx1 = x + 2.0 + 0.182 * fmin(fmax(bat, 0.0), 100.0);
 	for (py = y + 2; py <= y + 18; py++) {
 		for (px = x; px <= x + 25; px++) {
-		d = boxdist(px + 0.5, py + 0.5, x + 11.1, y + 10.0, 8.7, 4.6, 1.6);
-		blendpixel(px, py, c, (1.3 - fabs(d)) * 255.0);
+			d = boxdist(px + 0.5, py + 0.5, x + 11.1, y + 10.0, 8.7, 4.6, 1.6);
+			blendpixel(px, py, c, (1.3 - fabs(d)) * 255.0);
 
-		d = boxdist(px + 0.5, py + 0.5, x + 23.5, y + 10.0, 0.5, 1.4, 0.6);
-		blendpixel(px, py, c, (0.5 - d) * 255.0);
+			d = boxdist(px + 0.5, py + 0.5, x + 23.5, y + 10.0, 0.5, 1.4, 0.6);
+			blendpixel(px, py, c, (0.5 - d) * 255.0);
 
-		if (px < x + 2 || px > x + 20 || py < y + 5 || py > y + 14 || (bx1 <= x + 2.0 && !cur.chg))
-			continue;
-
-		hits = 0;
-		for (s = 0; s < 4; s++) {
-			infill = px + subpix[s][0] <= bx1;
-			inbolt = cur.chg && pointinpoly(px + subpix[s][0] - x, py + subpix[s][1] - y, bolt);
-			if (infill != inbolt)
-				hits++;
-		}
-		blendpixel(px, py, c, hits * 64);
+			if (px >= x + 2 && px <= x + 20 && py >= y + 5 && py <= y + 14 && (bx1 > x + 2.0 || chg)) {
+				if ((a = batfill(x, y, px, py, bx1, chg)) > 0)
+					blendpixel(px, py, c, a);
+			}
 		}
 	}
 }
@@ -370,33 +389,28 @@ drawclock(int x, int y, uint32_t c)
 }
 
 static void
-drawvolume(int x, int y, uint32_t c)
+drawvolume(int x, int y, int vol, int mute, uint32_t c)
 {
 	double th;
-	int hits, i, lvl, px, py, s;
+	int a, i, lvl, px, py;
 
-	for (py = y + 3; py <= y + 17; py++) {
-		for (px = x + 1; px <= x + 8; px++) {
-			hits = 0;
-			for (s = 0; s < 4; s++)
-				if (pointinpoly(px + subpix[s][0] - x, py + subpix[s][1] - y, spk))
-					hits++;
-			blendpixel(px, py, c, hits * 64);
-		}
-	}
+	for (py = y + 3; py <= y + 17; py++)
+		for (px = x + 1; px <= x + 8; px++)
+			if ((a = polyalpha(px - x, py - y, spk)) > 0)
+				blendpixel(px, py, c, a);
 
-	if (cur.mute) {
+	if (mute) {
 		drawline(x + 10.4, y + 7.2, x + 15.6, y + 12.8, c, 1.6);
 		drawline(x + 15.6, y + 7.2, x + 10.4, y + 12.8, c, 1.6);
 		return;
 	}
 
-	if (cur.vol <= 0)
+	if (vol <= 0)
 		lvl = 0;
-	else if (cur.vol >= 100)
+	else if (vol >= 100)
 		lvl = 4;
 	else
-		lvl = (cur.vol * 4 + 50) / 100;
+		lvl = (vol * 4 + 50) / 100;
 
 	for (i = 0; i < 4; i++) {
 		th = (i < lvl) ? 1.7 : 0.6;
@@ -405,12 +419,26 @@ drawvolume(int x, int y, uint32_t c)
 }
 
 static void
+drawchar(int x, int y, uint32_t c, int ch)
+{
+	int col, r;
+
+	if (ch >= 32 && ch <= 126)
+		ch -= 32;
+	else
+		ch = 0;
+
+	for (r = 0; r < FONT_HEIGHT; r++)
+		for (col = 0; col < FONT_WIDTH; col++)
+			blendpixel(x + col, y + r, c, fontdata[ch][r * FONT_WIDTH + col]);
+}
+
+static void
 drawtext(int *x, int y, int isz, uint32_t c, const char *fmt, ...)
 {
 	va_list ap;
-	char *p;
+	const char *p;
 	char s[32];
-	int ch, col, r;
 
 	*x += isz + ICON_SPACING;
 	va_start(ap, fmt);
@@ -418,14 +446,7 @@ drawtext(int *x, int y, int isz, uint32_t c, const char *fmt, ...)
 	va_end(ap);
 
 	for (p = s; *p; p++) {
-		ch = (unsigned char)*p;
-		if (ch >= 32 && ch <= 126)
-			ch -= 32;
-		else
-			ch = 0;
-		for (r = 0; r < FONT_HEIGHT; r++)
-			for (col = 0; col < FONT_WIDTH; col++)
-				blendpixel(*x + col, y + r, c, fontdata[ch][r * FONT_WIDTH + col]);
+		drawchar(*x, y, c, (unsigned char)*p);
 		*x += FONT_WIDTH;
 	}
 	*x += SPACING;
@@ -449,14 +470,14 @@ draw(void)
 		texty = (BAR_HEIGHT - FONT_HEIGHT) / 2;
 		x = PADDING_X;
 
-		drawbacklight(x, icony, COLOR_FG);
+		drawbacklight(x, icony, cur.bright, COLOR_FG);
 		drawtext(&x, texty, ICON_SIZE, COLOR_FG, "%d%%", cur.bright);
 
 		c = cur.mute ? COLOR_DISABLED : COLOR_FG;
-		drawvolume(x, icony, c);
+		drawvolume(x, icony, cur.vol, cur.mute, c);
 		drawtext(&x, texty, ICON_SIZE, c, "%d%%", cur.vol);
 
-		drawbattery(x, icony, COLOR_FG);
+		drawbattery(x, icony, cur.bat, cur.chg, COLOR_FG);
 		drawtext(&x, texty, (ICON_SIZE * 5) / 4, COLOR_FG, "%d%%", cur.bat);
 
 		drawclock(x, icony, COLOR_FG);
@@ -597,8 +618,7 @@ pulsereq(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp, size_t rlen
 	if (blen > sizeof(buf) - 30)
 		return -1;
 
-	tag = pulsetag;
-	pulsetag++;
+	tag = pulsetag++;
 
 	memset(buf, 0, 30);
 	packbe32(buf, blen + 10);
@@ -740,6 +760,14 @@ updatevolume(void)
 }
 
 static void
+updatestatus(void)
+{
+	updatesysfs();
+	updatevolume();
+	updateclock();
+}
+
+static void
 updateinputregion(void)
 {
 	struct wl_region *r;
@@ -751,9 +779,9 @@ updateinputregion(void)
 	if (!(r = wl_compositor_create_region(comp)))
 		return;
 
+	hx = 0;
+	hy = 0;
 	if (optautohide && !visible) {
-		hx = 0;
-		hy = 0;
 		if (selectedcorner == CORNER_TOP_RIGHT || selectedcorner == CORNER_BOTTOM_RIGHT)
 			hx = BAR_WIDTH - HOTSPOT_SIZE;
 		if (selectedcorner == CORNER_BOTTOM_LEFT || selectedcorner == CORNER_BOTTOM_RIGHT)
@@ -761,8 +789,6 @@ updateinputregion(void)
 		hw = HOTSPOT_SIZE;
 		hh = HOTSPOT_SIZE;
 	} else {
-		hx = 0;
-		hy = 0;
 		hw = BAR_WIDTH;
 		hh = BAR_HEIGHT;
 	}
@@ -782,11 +808,8 @@ setvisibility(int visiblenew)
 		visible = v;
 		armtimer(v);
 		updateinputregion();
-		if (v) {
-			updatesysfs();
-			updatevolume();
-			updateclock();
-		}
+		if (v)
+			updatestatus();
 		draw();
 	}
 }
@@ -886,11 +909,8 @@ lscfg(void *d, struct zwlr_layer_surface_v1 *s, uint32_t serial, uint32_t w, uin
 	zwlr_layer_surface_v1_ack_configure(s, serial);
 	configured = 1;
 	updateinputregion();
-	if (visible) {
-		updatesysfs();
-		updatevolume();
-		updateclock();
-	}
+	if (visible)
+		updatestatus();
 	draw();
 }
 
@@ -988,6 +1008,8 @@ cleanup(void)
 		wl_pointer_destroy(ptr);
 	if (seat)
 		wl_seat_destroy(seat);
+	if (reg)
+		wl_registry_destroy(reg);
 	if (shm)
 		wl_shm_destroy(shm);
 	if (comp)
@@ -1006,7 +1028,6 @@ setup(void)
 		.global_remove = regremove
 	};
 	struct sockaddr_nl sa;
-	struct wl_registry *reg;
 	struct wl_shm_pool *pool;
 	size_t sz;
 	int fd;
@@ -1057,9 +1078,7 @@ setup(void)
 	wl_display_roundtrip(dpy);
 
 	armtimer(visible);
-	updatesysfs();
-	updatevolume();
-	updateclock();
+	updatestatus();
 }
 
 int
