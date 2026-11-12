@@ -230,8 +230,7 @@ pointinpoly(double px, double py, const double pts[][2])
 	for (i = 0; i < 6; i++) {
 		if ((pts[i][1] > py) != (pts[j][1] > py)) {
 			x = pts[i][0] + (pts[j][0] - pts[i][0]) * (py - pts[i][1]) / (pts[j][1] - pts[i][1]);
-			if (px < x)
-				c = !c;
+			c ^= (px < x);
 		}
 		j = i;
 	}
@@ -361,7 +360,7 @@ static void
 drawbattery(int x, int y, int bat, int chg, uint32_t c)
 {
 	double bx1, d;
-	int a, px, py;
+	int px, py;
 
 	bx1 = x + 2.0 + 0.182 * fmin(fmax(bat, 0.0), 100.0);
 	for (py = y + 2; py <= y + 18; py++) {
@@ -372,10 +371,8 @@ drawbattery(int x, int y, int bat, int chg, uint32_t c)
 			d = boxdist(px + 0.5, py + 0.5, x + 23.5, y + 10.0, 0.5, 1.4, 0.6);
 			blendpixel(px, py, c, (0.5 - d) * 255.0);
 
-			if (px >= x + 2 && px <= x + 20 && py >= y + 5 && py <= y + 14 && (bx1 > x + 2.0 || chg)) {
-				if ((a = batfill(x, y, px, py, bx1, chg)) > 0)
-					blendpixel(px, py, c, a);
-			}
+			if (px >= x + 2 && px <= x + 20 && py >= y + 5 && py <= y + 14 && (bx1 > x + 2.0 || chg))
+				blendpixel(px, py, c, batfill(x, y, px, py, bx1, chg));
 		}
 	}
 }
@@ -392,12 +389,11 @@ static void
 drawvolume(int x, int y, int vol, int mute, uint32_t c)
 {
 	double th;
-	int a, i, lvl, px, py;
+	int i, lvl, px, py;
 
 	for (py = y + 3; py <= y + 17; py++)
 		for (px = x + 1; px <= x + 8; px++)
-			if ((a = polyalpha(px - x, py - y, speaker)) > 0)
-				blendpixel(px, py, c, a);
+			blendpixel(px, py, c, polyalpha(px - x, py - y, speaker));
 
 	if (mute) {
 		drawline(x + 10.4, y + 7.2, x + 15.6, y + 12.8, c, 1.6);
@@ -648,11 +644,8 @@ pulsereq(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp, size_t rlen
 			if (recvbuf(dummy, chunk) < 0)
 				return -1;
 		}
-		if (len >= 10 && resp[0] == 'L' && resp[5] == 'L' && unpackbe32(resp + 6) == tag) {
-			if (unpackbe32(resp + 1) == 2)
-				return (int)toread;
-			return -1;
-		}
+		if (len >= 10 && resp[0] == 'L' && resp[5] == 'L' && unpackbe32(resp + 6) == tag)
+			return (unpackbe32(resp + 1) == 2) ? (int)toread : -1;
 	}
 }
 
@@ -1160,23 +1153,22 @@ main(int argc, char *argv[])
 		if (pfds[1].revents & POLLIN) {
 			while ((n = read(timerfd, &exp, sizeof(exp))) < 0 && errno == EINTR)
 				continue;
-			if (n > 0 && updateclock())
-				dirty = 1;
-			if (pulsefd < 0 && updatevolume())
-				dirty = 1;
+			if (n > 0)
+				dirty |= updateclock();
+			if (pulsefd < 0)
+				dirty |= updatevolume();
 		}
 
 		if (pfds[2].revents & POLLIN) {
 			while (recv(netlinkfd, nlk, sizeof(nlk), 0) > 0)
 				continue;
-			if (updatesysfs())
-				dirty = 1;
+			dirty |= updatesysfs();
 		}
 
 		if (pfds[3].revents & (POLLERR | POLLHUP))
 			pulsedisconnect();
-		else if ((pfds[3].revents & POLLIN) && updatevolume())
-			dirty = 1;
+		else if (pfds[3].revents & POLLIN)
+			dirty |= updatevolume();
 
 		if (dirty && visible)
 			draw();
