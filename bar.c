@@ -3,6 +3,7 @@
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/netlink.h>
 #include <math.h>
 #include <poll.h>
@@ -25,8 +26,10 @@
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 #ifndef VERSION
-#define VERSION "1.0"
+#define VERSION "1.0.1"
 #endif
+
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 struct status {
 	int bright;
@@ -37,13 +40,44 @@ struct status {
 	char time[32];
 };
 
-static const uint32_t anchors[] = {
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
-	ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
+struct corner {
+	const char *name;
+	uint32_t anchor;
+	int hx;
+	int hy;
 };
-static const char *const corners[] = { "tl", "tr", "bl", "br" };
+
+struct state {
+	struct status cur;
+	struct wl_display *dpy;
+	struct wl_registry *reg;
+	struct wl_compositor *comp;
+	struct wl_shm *shm;
+	struct zwlr_layer_shell_v1 *shell;
+	struct zwlr_layer_surface_v1 *ls;
+	struct wl_surface *surf;
+	struct wl_buffer *buf;
+	struct wl_pointer *ptr;
+	struct wl_seat *seat;
+	uint32_t *pixeldata;
+	uint32_t outputnames[16];
+	uint32_t pulsetag;
+	int outputcount;
+	int timerfd;
+	int netlinkfd;
+	int pulsefd;
+	int corner;
+	int autohide;
+	int visible;
+	int configured;
+};
+
+static const struct corner corners[4] = {
+	{ "tl", ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 0, 0 },
+	{ "tr", ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT, BAR_WIDTH - HOTSPOT_SIZE, 0 },
+	{ "bl", ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, 0, BAR_HEIGHT - HOTSPOT_SIZE },
+	{ "br", ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT, BAR_WIDTH - HOTSPOT_SIZE, BAR_HEIGHT - HOTSPOT_SIZE }
+};
 static const double bolt[6][2] = {
 	{ 13.41, 5.56 }, { 6.90, 10.44 }, { 10.26, 10.44 },
 	{ 9.21, 14.44 }, { 15.30, 9.33 }, { 11.94, 9.33 }
@@ -154,36 +188,12 @@ static const uint8_t fontdata[95][120] = {
 	{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 101, 218, 148, 6, 1, 163, 97, 35, 235, 66, 176, 149, 22, 223, 62, 86, 196, 3, 15, 191, 252, 164, 3, 10, 19, 0, 0, 1, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 };
 const struct wl_interface xdg_popup_interface = { 0 };
-
-static struct wl_display *dpy;
-static struct wl_registry *reg;
-static struct wl_compositor *comp;
-static struct wl_shm *shm;
-static struct zwlr_layer_shell_v1 *shell;
-static struct zwlr_layer_surface_v1 *ls;
-static struct wl_surface *surf;
-static struct wl_buffer *buf;
-static struct wl_pointer *ptr;
-static struct wl_seat *seat;
-static uint32_t *pixeldata;
-static uint32_t outputnames[16];
-static uint32_t pulsetag;
-static int outputcount;
-static int timerfd = -1;
-static int netlinkfd = -1;
-static int pulsefd = -1;
-static int selectedcorner;
-static int optautohide;
-static int visible;
-static int configured;
-static struct status cur = { -1, -1, -1, -1, -1, "" };
-static char *argv0;
 static volatile sig_atomic_t running = 1;
 
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: %s [-hnv] [-c corner]\n", argv0);
+	fprintf(stderr,  "usage: %s [-hnv] [-c corner]\n",  program_invocation_short_name);
 	exit(1);
 }
 
@@ -192,6 +202,18 @@ sighandler(int sig)
 {
 	(void)sig;
 	running = 0;
+}
+
+static int
+parsecorner(const char *s)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_LEN(corners); i++) {
+		if (strcmp(s,  corners[i].name) == 0 || (s[0] == (char)('0' + i) && s[1] == '\0'))
+			return (int)i;
+	}
+	errx(1, "invalid corner: %s", s);
 }
 
 static void
@@ -220,14 +242,14 @@ boxdist(double px, double py, double cx, double cy, double rx, double ry, double
 }
 
 static int
-pointinpoly(double px, double py, const double pts[][2])
+pointinpoly(double px, double py, const double pts[][2], int n)
 {
 	double x;
 	int c, i, j;
 
 	c = 0;
-	j = 5;
-	for (i = 0; i < 6; i++) {
+	j = n - 1;
+	for (i = 0; i < n; i++) {
 		if ((pts[i][1] > py) != (pts[j][1] > py)) {
 			x = pts[i][0] + (pts[j][0] - pts[i][0]) * (py - pts[i][1]) / (pts[j][1] - pts[i][1]);
 			c ^= (px < x);
@@ -238,13 +260,13 @@ pointinpoly(double px, double py, const double pts[][2])
 }
 
 static int
-polyalpha(double ox, double oy, const double pts[][2])
+polyalpha(double ox, double oy, const double pts[][2], int n)
 {
 	int hits, s;
 
 	hits = 0;
 	for (s = 0; s < 4; s++)
-		hits += pointinpoly(ox + subpix[s][0], oy + subpix[s][1], pts);
+		hits += pointinpoly(ox + subpix[s][0], oy + subpix[s][1], pts, n);
 	return hits * 64;
 }
 
@@ -256,14 +278,14 @@ batfill(int x, int y, int px, int py, double bx1, int chg)
 	hits = 0;
 	for (s = 0; s < 4; s++) {
 		infill = px + subpix[s][0] <= bx1;
-		inbolt = chg && pointinpoly(px + subpix[s][0] - x, py + subpix[s][1] - y, bolt);
+		inbolt = chg && pointinpoly(px + subpix[s][0] - x, py + subpix[s][1] - y, bolt, ARRAY_LEN(bolt));
 		hits += (infill != inbolt);
 	}
 	return hits * 64;
 }
 
 static void
-blendpixel(int x, int y, uint32_t c, int a)
+blendpixel(uint32_t *pix, int x, int y, uint32_t c, int a)
 {
 	uint32_t *p;
 	uint32_t bg, fa, ia, out;
@@ -271,22 +293,24 @@ blendpixel(int x, int y, uint32_t c, int a)
 
 	if (x < 0 || x >= BAR_WIDTH || y < 0 || y >= BAR_HEIGHT || a <= 0)
 		return;
-	p = pixeldata + y * BAR_WIDTH + x;
+	p = pix + y * BAR_WIDTH + x;
 	fa = (((c >> 24) & 0xff) * (a > 255 ? 255 : a)) / 255;
 	if (fa >= 255) {
 		*p = c;
-	} else if (fa > 0) {
-		bg = *p;
-		ia = 255 - fa;
-		out = 0;
-		for (s = 0; s < 32; s += 8)
-			out |= (uint32_t)((((c >> s) & 0xff) * fa + ((bg >> s) & 0xff) * ia) / 255) << s;
-		*p = out;
+		return;
 	}
+	if (fa == 0)
+		return;
+	bg = *p;
+	ia = 255 - fa;
+	out = 0;
+	for (s = 0; s < 32; s += 8)
+		out |= (uint32_t)((((c >> s) & 0xff) * fa + ((bg >> s) & 0xff) * ia) / 255) << s;
+	*p = out;
 }
 
 static void
-drawline(double x0, double y0, double x1, double y1, uint32_t c, double th)
+drawline(uint32_t *pix, double x0, double y0, double x1, double y1, uint32_t c, double th)
 {
 	double dx, dy, hw, l2, t;
 	int x, y;
@@ -299,63 +323,35 @@ drawline(double x0, double y0, double x1, double y1, uint32_t c, double th)
 	for (y = fmin(y0, y1) - th; y <= fmax(y0, y1) + th + 1.0; y++) {
 		for (x = fmin(x0, x1) - th; x <= fmax(x0, x1) + th + 1.0; x++) {
 			t = l2 <= 0.0001 ? 0.0 : fmin(fmax(((x + 0.5 - x0) * dx + (y + 0.5 - y0) * dy) / l2, 0.0), 1.0);
-			blendpixel(x, y, c, (hw - hypot(x + 0.5 - (x0 + t * dx), y + 0.5 - (y0 + t * dy))) * 255.0);
+			blendpixel(pix, x, y, c, (hw - hypot(x + 0.5 - (x0 + t * dx), y + 0.5 - (y0 + t * dy))) * 255.0);
 		}
 	}
 }
 
 static void
-drawarcpixel(double cx, double cy, double r, int arc, uint32_t c, double hw, int x, int y)
+drawarc(uint32_t *pix, double cx, double cy, double r, int arc, uint32_t c, double th)
 {
-	double d, dx, dy;
-
-	dx = x + 0.5 - cx;
-	dy = y + 0.5 - cy;
-	if (arc && (dx <= 0.0 || fabs(dy) > 1.1155 * dx))
-		return;
-	d = fabs(hypot(dx, dy) - r);
-	blendpixel(x, y, c, (hw - d) * 255.0);
-}
-
-static void
-drawarc(double cx, double cy, double r, int arc, uint32_t c, double th)
-{
-	double hw;
-	int x, y;
+	double dx, dy, hw;
+	int a, x, y;
 
 	hw = th * 0.5 + 0.5;
 	for (y = cy - r - th; y <= cy + r + th + 1.0; y++) {
-		for (x = cx - r - th; x <= cx + r + th + 1.0; x++)
-			drawarcpixel(cx, cy, r, arc, c, hw, x, y);
+		for (x = cx - r - th; x <= cx + r + th + 1.0; x++) {
+			dx = x + 0.5 - cx;
+			dy = y + 0.5 - cy;
+			a = (arc && (dx <= 0.0 || fabs(dy) > 1.1155 * dx)) ? 0 : (int)((hw - fabs(hypot(dx, dy) - r)) * 255.0);
+			blendpixel(pix, x, y, c, a);
+		}
 	}
 }
 
 static void
-drawbacklightrow(int x, int y, int py, double ax, uint32_t c)
+drawbacklight(uint32_t *pix, int x, int y, int bright, uint32_t c)
 {
-	double d, dx, dy, w;
-	int px;
+	double ax, d, dx, dy, w;
+	int a, lvl, px, py;
 
-	dy = py + 0.5 - (y + 10.0);
-	if (fabs(dy) >= 5.95)
-		return;
-	w = sqrt(1.0 - (dy / 5.95) * (dy / 5.95));
-	for (px = x + 3; px <= x + 17; px++) {
-		dx = px + 0.5 - (x + 10.0);
-		if (dx < -5.95 * w || dx > ax * w)
-			continue;
-		d = hypot(dx, dy);
-		blendpixel(px, py, c, (d > 5.45 ? 6.45 - d : 1.0) * 255.0);
-	}
-}
-
-static void
-drawbacklight(int x, int y, int bright, uint32_t c)
-{
-	double ax;
-	int lvl, py;
-
-	drawarc(x + 10.0, y + 10.0, 6.8, 0, c, 1.7);
+	drawarc(pix, x + 10.0, y + 10.0, 6.8, 0, c, 1.7);
 	if (bright <= 0)
 		lvl = 0;
 	else if (bright >= 100)
@@ -367,60 +363,66 @@ drawbacklight(int x, int y, int bright, uint32_t c)
 		return;
 
 	ax = 5.95 * ((double)lvl / 3.0 - 1.0);
-	for (py = y + 3; py <= y + 17; py++)
-		drawbacklightrow(x, y, py, ax, c);
-}
-
-static void
-drawbatterypixel(int x, int y, int px, int py, double bx1, int chg, uint32_t c)
-{
-	double d;
-
-	d = boxdist(px + 0.5, py + 0.5, x + 11.1, y + 10.0, 8.7, 4.6, 1.6);
-	blendpixel(px, py, c, (1.3 - fabs(d)) * 255.0);
-
-	d = boxdist(px + 0.5, py + 0.5, x + 23.5, y + 10.0, 0.5, 1.4, 0.6);
-	blendpixel(px, py, c, (0.5 - d) * 255.0);
-
-	if (px >= x + 2 && px <= x + 20 && py >= y + 5 && py <= y + 14 && (bx1 > x + 2.0 || chg))
-		blendpixel(px, py, c, batfill(x, y, px, py, bx1, chg));
-}
-
-static void
-drawbattery(int x, int y, int bat, int chg, uint32_t c)
-{
-	double bx1;
-	int px, py;
-
-	bx1 = x + 2.0 + 0.182 * fmin(fmax(bat, 0.0), 100.0);
-	for (py = y + 2; py <= y + 18; py++) {
-		for (px = x; px <= x + 25; px++)
-			drawbatterypixel(x, y, px, py, bx1, chg, c);
+	for (py = y + 3; py <= y + 17; py++) {
+		dy = py + 0.5 - (y + 10.0);
+		if (fabs(dy) >= 5.95)
+			continue;
+		w = sqrt(1.0 - (dy / 5.95) * (dy / 5.95));
+		for (px = x + 3; px <= x + 17; px++) {
+			dx = px + 0.5 - (x + 10.0);
+			d = hypot(dx, dy);
+			a = (dx < -5.95 * w || dx > ax * w) ? 0 : (int)((d > 5.45 ? 6.45 - d : 1.0) * 255.0);
+			blendpixel(pix, px, py, c, a);
+		}
 	}
 }
 
 static void
-drawclock(int x, int y, uint32_t c)
+drawbattery(uint32_t *pix, int x, int y, int bat, int chg, uint32_t c)
 {
-	drawarc(x + 10.0, y + 10.0, 6.8, 0, c, 1.6);
-	drawline(x + 10.0, y + 10.0, x + 10.0, y + 5.6, c, 1.6);
-	drawline(x + 10.0, y + 10.0, x + 13.2, y + 11.6, c, 1.6);
+	double bx1, d;
+	int px, py;
+
+	for (py = y + 2; py <= y + 18; py++) {
+		for (px = x; px <= x + 25; px++) {
+			d = boxdist(px + 0.5, py + 0.5, x + 11.1, y + 10.0, 8.7, 4.6, 1.6);
+			blendpixel(pix, px, py, c, (1.3 - fabs(d)) * 255.0);
+			d = boxdist(px + 0.5, py + 0.5, x + 23.5, y + 10.0, 0.5, 1.4, 0.6);
+			blendpixel(pix, px, py, c, (0.5 - d) * 255.0);
+		}
+	}
+
+	bx1 = x + 2.0 + 0.182 * fmin(fmax(bat, 0.0), 100.0);
+	if (bx1 <= x + 2.0 && !chg)
+		return;
+	for (py = y + 5; py <= y + 14; py++) {
+		for (px = x + 2; px <= x + 20; px++)
+			blendpixel(pix, px, py, c, batfill(x, y, px, py, bx1, chg));
+	}
 }
 
 static void
-drawvolume(int x, int y, int vol, int mute, uint32_t c)
+drawclock(uint32_t *pix, int x, int y, uint32_t c)
+{
+	drawarc(pix, x + 10.0, y + 10.0, 6.8, 0, c, 1.6);
+	drawline(pix, x + 10.0, y + 10.0, x + 10.0, y + 5.6, c, 1.6);
+	drawline(pix, x + 10.0, y + 10.0, x + 13.2, y + 11.6, c, 1.6);
+}
+
+static void
+drawvolume(uint32_t *pix, int x, int y, int vol, int mute, uint32_t c)
 {
 	double th;
 	int i, lvl, px, py;
 
 	for (py = y + 3; py <= y + 17; py++) {
 		for (px = x + 1; px <= x + 8; px++)
-			blendpixel(px, py, c, polyalpha(px - x, py - y, speaker));
+			blendpixel(pix, px, py, c, polyalpha(px - x, py - y, speaker, ARRAY_LEN(speaker)));
 	}
 
 	if (mute) {
-		drawline(x + 10.4, y + 7.2, x + 15.6, y + 12.8, c, 1.6);
-		drawline(x + 15.6, y + 7.2, x + 10.4, y + 12.8, c, 1.6);
+		drawline(pix, x + 10.4, y + 7.2, x + 15.6, y + 12.8, c, 1.6);
+		drawline(pix, x + 15.6, y + 7.2, x + 10.4, y + 12.8, c, 1.6);
 		return;
 	}
 
@@ -433,12 +435,12 @@ drawvolume(int x, int y, int vol, int mute, uint32_t c)
 
 	for (i = 0; i < 4; i++) {
 		th = (i < lvl) ? 1.7 : 0.6;
-		drawarc(x + 6.8, y + 10.0, 2.8 + i * 2.8, 1, c, th);
+		drawarc(pix, x + 6.8, y + 10.0, 2.8 + i * 2.8, 1, c, th);
 	}
 }
 
 static void
-drawchar(int x, int y, uint32_t c, int ch)
+drawchar(uint32_t *pix, int x, int y, uint32_t c, int ch)
 {
 	int col, r;
 
@@ -449,12 +451,12 @@ drawchar(int x, int y, uint32_t c, int ch)
 
 	for (r = 0; r < FONT_HEIGHT; r++) {
 		for (col = 0; col < FONT_WIDTH; col++)
-			blendpixel(x + col, y + r, c, fontdata[ch][r * FONT_WIDTH + col]);
+			blendpixel(pix, x + col, y + r, c, fontdata[ch][r * FONT_WIDTH + col]);
 	}
 }
 
 static void
-drawtext(int *x, int y, int isz, uint32_t c, const char *fmt, ...)
+drawtext(uint32_t *pix, int *x, int y, int isz, uint32_t c, const char *fmt, ...)
 {
 	va_list ap;
 	const char *p;
@@ -465,51 +467,51 @@ drawtext(int *x, int y, int isz, uint32_t c, const char *fmt, ...)
 	vsnprintf(s, sizeof(s), fmt, ap);
 	va_end(ap);
 
-	for (p = s; *p; p++) {
-		drawchar(*x, y, c, (unsigned char)*p);
+	for (p = s; *p != '\0'; p++) {
+		drawchar(pix, *x, y, c, (unsigned char)*p);
 		*x += FONT_WIDTH;
 	}
 	*x += SPACING;
 }
 
 static void
-draw(void)
+draw(const struct state *st)
 {
 	uint32_t c;
 	int i, icony, texty, x;
 
-	if (!configured || !pixeldata || !surf || !ls)
+	if (!st->configured || !st->pixeldata || !st->surf || !st->ls)
 		return;
-	if (optautohide && !visible) {
-		memset(pixeldata, 0, (size_t)BAR_WIDTH * BAR_HEIGHT * sizeof(*pixeldata));
+	if (!st->visible) {
+		memset(st->pixeldata, 0, (size_t)BAR_WIDTH * BAR_HEIGHT * sizeof(*st->pixeldata));
 	} else {
 		for (i = 0; i < BAR_WIDTH * BAR_HEIGHT; i++)
-			pixeldata[i] = COLOR_BG;
+			st->pixeldata[i] = COLOR_BG;
 
 		icony = (BAR_HEIGHT > ICON_SIZE) ? (BAR_HEIGHT - ICON_SIZE) / 2 : 0;
 		texty = (BAR_HEIGHT - FONT_HEIGHT) / 2;
 		x = PADDING_X;
 
-		drawbacklight(x, icony, cur.bright, COLOR_FG);
-		drawtext(&x, texty, ICON_SIZE, COLOR_FG, "%d%%", cur.bright);
+		drawbacklight(st->pixeldata, x, icony, st->cur.bright, COLOR_FG);
+		drawtext(st->pixeldata, &x, texty, ICON_SIZE, COLOR_FG, "%d%%", st->cur.bright);
 
-		c = cur.mute ? COLOR_DISABLED : COLOR_FG;
-		drawvolume(x, icony, cur.vol, cur.mute, c);
-		drawtext(&x, texty, ICON_SIZE, c, "%d%%", cur.vol);
+		c = st->cur.mute ? COLOR_DISABLED : COLOR_FG;
+		drawvolume(st->pixeldata, x, icony, st->cur.vol, st->cur.mute, c);
+		drawtext(st->pixeldata, &x, texty, ICON_SIZE, c, "%d%%", st->cur.vol);
 
-		drawbattery(x, icony, cur.bat, cur.chg, COLOR_FG);
-		drawtext(&x, texty, (ICON_SIZE * 5) / 4, COLOR_FG, "%d%%", cur.bat);
+		drawbattery(st->pixeldata, x, icony, st->cur.bat, st->cur.chg, COLOR_FG);
+		drawtext(st->pixeldata, &x, texty, (ICON_SIZE * 5) / 4, COLOR_FG, "%d%%", st->cur.bat);
 
-		drawclock(x, icony, COLOR_FG);
-		drawtext(&x, texty, ICON_SIZE, COLOR_FG, "%s", cur.time);
+		drawclock(st->pixeldata, x, icony, COLOR_FG);
+		drawtext(st->pixeldata, &x, texty, ICON_SIZE, COLOR_FG, "%s", st->cur.time);
 	}
-	wl_surface_damage(surf, 0, 0, BAR_WIDTH, BAR_HEIGHT);
-	wl_surface_attach(surf, buf, 0, 0);
-	wl_surface_commit(surf);
+	wl_surface_damage(st->surf, 0, 0, BAR_WIDTH, BAR_HEIGHT);
+	wl_surface_attach(st->surf, st->buf, 0, 0);
+	wl_surface_commit(st->surf);
 }
 
 static void
-armtimer(int enable)
+armtimer(int timerfd, int enable)
 {
 	struct itimerspec its;
 	struct timespec ts;
@@ -522,94 +524,105 @@ armtimer(int enable)
 		return;
 	}
 	its.it_interval.tv_sec = 1;
-	if (clock_gettime(CLOCK_REALTIME, &ts) < 0 || !ts.tv_nsec) {
+	if (clock_gettime(CLOCK_REALTIME, &ts) < 0 || !ts.tv_nsec)
 		its.it_value.tv_sec = 1;
-	} else {
+	else
 		its.it_value.tv_nsec = 1000000000L - ts.tv_nsec;
-	}
 	timerfd_settime(timerfd, 0, &its, NULL);
 }
 
 static int
-readsysfs(const char *base, const char *entry)
+readsysfs(const char *base, const char *entry, char *buf, size_t sz)
 {
-	char *end;
-	char b[32], p[128];
-	long val;
-	int fd, n;
+	char path[256];
+	ssize_t n;
+	int fd, len;
 
-	snprintf(p, sizeof(p), "%s/%s", base, entry);
-	if ((fd = open(p, O_RDONLY | O_CLOEXEC)) < 0)
+	len = snprintf(path, sizeof(path), "%s/%s", base, entry);
+	if (len < 0 || (size_t)len >= sizeof(path))
 		return -1;
-
-	while ((n = read(fd, b, sizeof(b) - 1)) < 0 && errno == EINTR)
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	while ((n = read(fd, buf, sz - 1)) < 0 && errno == EINTR)
 		continue;
 	close(fd);
 	if (n <= 0)
 		return -1;
+	buf[n] = '\0';
+	return 0;
+}
 
-	b[n] = '\0';
-	if (b[0] < '0' || b[0] > '9')
-		return (unsigned char)b[0];
+static int
+readsysfsint(const char *base, const char *entry)
+{
+	char *end;
+	char buf[32];
+	long val;
+
+	if (readsysfs(base, entry, buf, sizeof(buf)) < 0)
+		return -1;
 	errno = 0;
-	val = strtol(b, &end, 10);
-	if (errno || end == b)
+	val = strtol(buf, &end, 10);
+	if (errno || end == buf || (*end != '\0' && *end != '\n'))
+		return -1;
+	if (val < 0 || val > INT_MAX)
 		return -1;
 	return (int)val;
 }
 
 static int
-updatesysfs(void)
+updatesysfs(struct status *cur)
 {
+	char buf[32];
 	int b, c, curb, maxb, v;
 
-	b = readsysfs(BATTERY_PATH, "capacity");
+	b = readsysfsint(BATTERY_PATH, "capacity");
 	if (b < 0)
 		b = 0;
-	c = readsysfs(BATTERY_PATH, "status") == 'C';
+	c = readsysfs(BATTERY_PATH, "status", buf, sizeof(buf)) == 0 && buf[0] == 'C';
 
-	curb = readsysfs(BACKLIGHT_PATH, "brightness");
-	maxb = readsysfs(BACKLIGHT_PATH, "max_brightness");
+	curb = readsysfsint(BACKLIGHT_PATH, "brightness");
+	maxb = readsysfsint(BACKLIGHT_PATH, "max_brightness");
 	if (curb < 0 || maxb <= 0)
 		v = 0;
 	else
-		v = (curb * 100 + maxb / 2) / maxb;
+		v = (int)(((int64_t)curb * 100 + maxb / 2) / maxb);
 
-	if (v == cur.bright && b == cur.bat && c == cur.chg)
+	if (v == cur->bright && b == cur->bat && c == cur->chg)
 		return 0;
 
-	cur.bright = v;
-	cur.bat = b;
-	cur.chg = c;
+	cur->bright = v;
+	cur->bat = b;
+	cur->chg = c;
 	return 1;
 }
 
 static int
-updateclock(void)
+updateclock(struct status *cur)
 {
 	struct tm tm;
-	char b[32];
+	char buf[32];
 	time_t t;
 
 	t = time(NULL);
-	if (!localtime_r(&t, &tm) || !strftime(b, sizeof(b), TIME_FORMAT, &tm))
+	if (!localtime_r(&t, &tm) || !strftime(buf, sizeof(buf), TIME_FORMAT, &tm))
 		return 0;
-	if (!strcmp(b, cur.time))
+	if (strcmp(buf, cur->time) == 0)
 		return 0;
 
-	strcpy(cur.time, b);
+	strcpy(cur->time, buf);
 	return 1;
 }
 
 static int
-recvbuf(void *buf, size_t len)
+recvbuf(int fd, void *buf, size_t len)
 {
 	size_t off;
 	ssize_t n;
 
 	off = 0;
 	while (off < len) {
-		n = recv(pulsefd, (char *)buf + off, len - off, 0);
+		n = recv(fd, (char *)buf + off, len - off, 0);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -619,65 +632,65 @@ recvbuf(void *buf, size_t len)
 	return 0;
 }
 
-static void
-pulsedisconnect(void)
-{
-	if (pulsefd >= 0)
-		close(pulsefd);
-	pulsefd = -1;
-}
-
 static int
-pulseskip(size_t rem)
+drainfd(int fd, size_t rem)
 {
 	uint8_t dummy[64];
 	size_t chunk;
 
-	for (; rem > 0; rem -= chunk) {
+	while (rem > 0) {
 		chunk = rem < sizeof(dummy) ? rem : sizeof(dummy);
-		if (recvbuf(dummy, chunk) < 0)
+		if (recvbuf(fd, dummy, chunk) < 0)
 			return -1;
+		rem -= chunk;
 	}
 	return 0;
 }
 
-static int
-pulsereq(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp, size_t rlen)
+static void
+pulsedisconnect(struct state *st)
 {
-	uint8_t buf[512];
+	if (st->pulsefd >= 0)
+		close(st->pulsefd);
+	st->pulsefd = -1;
+}
+
+static int
+pulsereq(struct state *st, uint32_t cmd, const uint8_t *body, size_t blen, uint8_t *resp, size_t rlen)
+{
+	uint8_t pkt[512];
 	size_t len, toread;
 	ssize_t n;
 	uint32_t tag;
 
-	if (blen > sizeof(buf) - 30)
+	if (blen > sizeof(pkt) - 30)
 		return -1;
 
-	tag = pulsetag++;
-
-	memset(buf, 0, 30);
-	packbe32(buf, blen + 10);
-	memset(buf + 4, 0xff, 4);
-	buf[20] = 'L';
-	packbe32(buf + 21, cmd);
-	buf[25] = 'L';
-	packbe32(buf + 26, tag);
+	tag = st->pulsetag++;
+	memset(pkt, 0, 30);
+	packbe32(pkt, blen + 10);
+	memset(pkt + 4, 0xff, 4);
+	pkt[20] = 'L';
+	packbe32(pkt + 21, cmd);
+	pkt[25] = 'L';
+	packbe32(pkt + 26, tag);
 
 	if (blen > 0)
-		memcpy(buf + 30, b, blen);
+		memcpy(pkt + 30, body, blen);
 
-	while ((n = send(pulsefd, buf, 30 + blen, MSG_NOSIGNAL)) < 0 && errno == EINTR)
+	while ((n = send(st->pulsefd, pkt, 30 + blen, MSG_NOSIGNAL)) < 0 && errno == EINTR)
 		continue;
 	if (n != (ssize_t)(30 + blen))
 		return -1;
 
 	for (;;) {
-		if (recvbuf(resp, 20) < 0)
+		if (recvbuf(st->pulsefd, resp, 20) < 0)
 			return -1;
 		len = unpackbe32(resp);
 		toread = len < rlen ? len : rlen;
-		if (recvbuf(resp, toread) < 0)
+		if (recvbuf(st->pulsefd, resp, toread) < 0)
 			return -1;
-		if (len > toread && pulseskip(len - toread) < 0)
+		if (drainfd(st->pulsefd, len > toread ? len - toread : 0) < 0)
 			return -1;
 		if (len >= 10 && resp[0] == 'L' && resp[5] == 'L' && unpackbe32(resp + 6) == tag)
 			return (unpackbe32(resp + 1) == 2) ? (int)toread : -1;
@@ -685,81 +698,90 @@ pulsereq(uint32_t cmd, const uint8_t *b, size_t blen, uint8_t *resp, size_t rlen
 }
 
 static int
-pulseconnect(void)
+pulsecookie(uint8_t *dst)
 {
-	struct sockaddr_un sa;
-	struct timeval tv;
 	const char *home;
-	const char *rundir;
-	uint8_t body[266], resp[1024];
 	char path[256];
-	int cfd, n;
-
-	pulsedisconnect();
-
-	tv.tv_sec = 0;
-	tv.tv_usec = 250000;
-	memset(body, 0, sizeof(body));
-	body[0] = 'L';
-	packbe32(body + 1, 35);
-	body[5] = 'x';
-	packbe32(body + 6, 256);
+	ssize_t n;
+	int cfd, len;
 
 	if (!(home = getenv("HOME")))
 		return -1;
+	len = snprintf(path, sizeof(path), "%s/.config/pulse/cookie", home);
+	if (len < 0 || (size_t)len >= sizeof(path))
+		return -1;
+	if ((cfd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	while ((n = read(cfd, dst, 256)) < 0 && errno == EINTR)
+		continue;
+	close(cfd);
+	return n == 256 ? 0 : -1;
+}
 
-	snprintf(path, sizeof(path), "%s/.config/pulse/cookie", home);
+static int
+pulseconnect(struct state *st)
+{
+	struct sockaddr_un sa;
+	struct timeval tv;
+	const char *rundir;
+	uint8_t body[266], resp[1024];
+	int len;
+
+	pulsedisconnect(st);
+	if (pulsecookie(body + 10) < 0)
+		return -1;
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sun_family = AF_UNIX;
 	rundir = getenv("XDG_RUNTIME_DIR");
 	if (rundir)
-		snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/pulse/native", rundir);
+		len = snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/pulse/native", rundir);
 	else
-		snprintf(sa.sun_path, sizeof(sa.sun_path), PULSE_PATH, (unsigned int)getuid());
-
-	if ((pulsefd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+		len = snprintf(sa.sun_path, sizeof(sa.sun_path), PULSE_PATH, (unsigned int)getuid());
+	if (len < 0 || (size_t)len >= sizeof(sa.sun_path))
 		return -1;
 
-	setsockopt(pulsefd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if ((st->pulsefd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+		return -1;
 
-	if (connect(pulsefd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
-		goto disconnect;
+	tv.tv_sec = 0;
+	tv.tv_usec = 250000;
+	setsockopt(st->pulsefd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-	if ((cfd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
-		goto disconnect;
-
-	while ((n = read(cfd, body + 10, 256)) < 0 && errno == EINTR)
-		continue;
-	close(cfd);
-	if (n != 256)
+	if (connect(st->pulsefd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
 		goto disconnect;
 
-	if (pulsereq(8, body, sizeof(body), resp, sizeof(resp)) < 0)
+	memset(body, 0, 10);
+	body[0] = 'L';
+	packbe32(body + 1, 35);
+	body[5] = 'x';
+	packbe32(body + 6, 256);
+
+	if (pulsereq(st, 8, body, sizeof(body), resp, sizeof(resp)) < 0)
 		goto disconnect;
-	if (pulsereq(9, (const uint8_t *)"Ptapplication.name\0L\0\0\0\4x\0\0\0\4bar\0N", 34, resp, sizeof(resp)) < 0)
+	if (pulsereq(st, 9, (const uint8_t *)"Ptapplication.name\0L\0\0\0\4x\0\0\0\4bar\0N", 34, resp, sizeof(resp)) < 0)
 		goto disconnect;
-	if (pulsereq(35, (const uint8_t *)"L\0\0\x02\xff", 5, resp, sizeof(resp)) < 0)
+	if (pulsereq(st, 35, (const uint8_t *)"L\0\0\x02\xff", 5, resp, sizeof(resp)) < 0)
 		goto disconnect;
 
 	return 0;
 disconnect:
-	pulsedisconnect();
+	pulsedisconnect(st);
 	return -1;
 }
 
 static int
-updatevolume(void)
+updatevolume(struct state *st)
 {
 	uint8_t resp[4096];
 	int chans, len, mute, v, vidx;
 
-	if (pulsefd < 0 && pulseconnect() < 0)
+	if (st->pulsefd < 0 && pulseconnect(st) < 0)
 		return 0;
 
-	len = pulsereq(21, (const uint8_t *)"L\xff\xff\xff\xfft@DEFAULT_SINK@", 21, resp, sizeof(resp));
+	len = pulsereq(st, 21, (const uint8_t *)"L\xff\xff\xff\xfft@DEFAULT_SINK@", 21, resp, sizeof(resp));
 	if (len < 0) {
-		pulsedisconnect();
+		pulsedisconnect(st);
 		return 0;
 	}
 
@@ -780,67 +802,64 @@ updatevolume(void)
 		break;
 	}
 
-	if (v < 0 || (v == cur.vol && mute == cur.mute))
+	if (v < 0 || (v == st->cur.vol && mute == st->cur.mute))
 		return 0;
 
-	cur.vol = v;
-	cur.mute = mute;
+	st->cur.vol = v;
+	st->cur.mute = mute;
 	return 1;
 }
 
 static void
-updatestatus(void)
+updatestatus(struct state *st)
 {
-	updatesysfs();
-	updatevolume();
-	updateclock();
+	updatesysfs(&st->cur);
+	updatevolume(st);
+	updateclock(&st->cur);
 }
 
 static void
-updateinputregion(void)
+updateinputregion(const struct state *st)
 {
 	struct wl_region *r;
 	int hh, hw, hx, hy;
 
-	if (!surf)
+	if (!st->surf)
+		return;
+	if (!(r = wl_compositor_create_region(st->comp)))
 		return;
 
-	if (!(r = wl_compositor_create_region(comp)))
-		return;
-
-	hx = 0;
-	hy = 0;
-	if (optautohide && !visible) {
-		if (selectedcorner == CORNER_TOP_RIGHT || selectedcorner == CORNER_BOTTOM_RIGHT)
-			hx = BAR_WIDTH - HOTSPOT_SIZE;
-		if (selectedcorner == CORNER_BOTTOM_LEFT || selectedcorner == CORNER_BOTTOM_RIGHT)
-			hy = BAR_HEIGHT - HOTSPOT_SIZE;
+	if (!st->visible) {
+		hx = corners[st->corner].hx;
+		hy = corners[st->corner].hy;
 		hw = HOTSPOT_SIZE;
 		hh = HOTSPOT_SIZE;
 	} else {
+		hx = 0;
+		hy = 0;
 		hw = BAR_WIDTH;
 		hh = BAR_HEIGHT;
 	}
 
 	wl_region_add(r, hx, hy, hw, hh);
-	wl_surface_set_input_region(surf, r);
+	wl_surface_set_input_region(st->surf, r);
 	wl_region_destroy(r);
 }
 
 static void
-setvisibility(int visiblenew)
+setvisibility(struct state *st, int vnew)
 {
 	int v;
 
-	v = optautohide ? visiblenew : 1;
-	if (visible != v) {
-		visible = v;
-		armtimer(v);
-		updateinputregion();
-		if (v)
-			updatestatus();
-		draw();
-	}
+	v = st->autohide ? vnew : 1;
+	if (st->visible == v)
+		return;
+	st->visible = v;
+	armtimer(st->timerfd, v);
+	updateinputregion(st);
+	if (v)
+		updatestatus(st);
+	draw(st);
 }
 
 static void
@@ -877,23 +896,21 @@ ptrmotion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t sx, wl_fixed_
 static void
 ptrenter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy)
 {
-	(void)d;
 	(void)p;
 	(void)serial;
 	(void)s;
 	(void)sx;
 	(void)sy;
-	setvisibility(1);
+	setvisibility(d, 1);
 }
 
 static void
 ptrleave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
-	(void)d;
 	(void)p;
 	(void)serial;
 	(void)s;
-	setvisibility(0);
+	setvisibility(d, 0);
 }
 
 static void
@@ -906,73 +923,76 @@ seatcaps(void *d, struct wl_seat *s, uint32_t capabilities)
 		.button = ptrbtn,
 		.axis = ptraxis
 	};
+	struct state *st;
 
-	(void)d;
-	if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !ptr) {
-		ptr = wl_seat_get_pointer(s);
-		wl_pointer_add_listener(ptr, &ptrl, NULL);
-	} else if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && ptr) {
-		wl_pointer_destroy(ptr);
-		ptr = NULL;
+	st = d;
+	if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !st->ptr) {
+		st->ptr = wl_seat_get_pointer(s);
+		if (st->ptr)
+			wl_pointer_add_listener(st->ptr, &ptrl, st);
+	} else if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && st->ptr) {
+		wl_pointer_destroy(st->ptr);
+		st->ptr = NULL;
 	}
 }
 
 static void
-destroysurface(void)
+destroysurface(struct state *st)
 {
-	configured = 0;
-	if (ls)
-		zwlr_layer_surface_v1_destroy(ls);
-	if (surf)
-		wl_surface_destroy(surf);
-	ls = NULL;
-	surf = NULL;
+	st->configured = 0;
+	if (st->ls)
+		zwlr_layer_surface_v1_destroy(st->ls);
+	if (st->surf)
+		wl_surface_destroy(st->surf);
+	st->ls = NULL;
+	st->surf = NULL;
 }
 
 static void
 lscfg(void *d, struct zwlr_layer_surface_v1 *s, uint32_t serial, uint32_t w, uint32_t h)
 {
-	(void)d;
+	struct state *st;
+
 	(void)w;
 	(void)h;
+	st = d;
 	zwlr_layer_surface_v1_ack_configure(s, serial);
-	configured = 1;
-	updateinputregion();
-	if (visible)
-		updatestatus();
-	draw();
+	st->configured = 1;
+	updateinputregion(st);
+	if (st->visible)
+		updatestatus(st);
+	draw(st);
 }
 
 static void
 lsclosed(void *d, struct zwlr_layer_surface_v1 *s)
 {
-	(void)d;
 	(void)s;
-	destroysurface();
+	destroysurface(d);
 }
 
 static void
-createsurface(void)
+createsurface(struct state *st)
 {
 	static const struct zwlr_layer_surface_v1_listener lsl = {
 		.configure = lscfg,
 		.closed = lsclosed
 	};
 
-	if (ls || !outputcount || !comp || !shell)
+	if (st->ls || !st->outputcount || !st->comp || !st->shell)
 		return;
-	if (!(surf = wl_compositor_create_surface(comp)))
+	if (!(st->surf = wl_compositor_create_surface(st->comp)))
 		return;
-	if (!(ls = zwlr_layer_shell_v1_get_layer_surface(shell, surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "bar"))) {
-		wl_surface_destroy(surf);
-		surf = NULL;
+	if (!(st->ls = zwlr_layer_shell_v1_get_layer_surface(st->shell, st->surf, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "bar"))) {
+		wl_surface_destroy(st->surf);
+		st->surf = NULL;
 		return;
 	}
-	zwlr_layer_surface_v1_add_listener(ls, &lsl, NULL);
-	zwlr_layer_surface_v1_set_size(ls, BAR_WIDTH, BAR_HEIGHT);
-	zwlr_layer_surface_v1_set_anchor(ls, anchors[selectedcorner]);
-	zwlr_layer_surface_v1_set_exclusive_zone(ls, 0);
-	wl_surface_commit(surf);
+	zwlr_layer_surface_v1_add_listener(st->ls, &lsl, st);
+	zwlr_layer_surface_v1_set_size(st->ls, BAR_WIDTH, BAR_HEIGHT);
+	zwlr_layer_surface_v1_set_anchor(st->ls, corners[st->corner].anchor);
+	zwlr_layer_surface_v1_set_exclusive_zone(st->ls, 0);
+	wl_surface_commit(st->surf);
 }
 
 static void
@@ -981,251 +1001,268 @@ regglob(void *d, struct wl_registry *r, uint32_t n, const char *i, uint32_t v)
 	static const struct wl_seat_listener seatl = {
 		.capabilities = seatcaps
 	};
+	struct state *st;
 
-	(void)d;
 	(void)v;
-	if (!strcmp(i, wl_compositor_interface.name)) {
-		comp = wl_registry_bind(r, n, &wl_compositor_interface, 1);
-	} else if (!strcmp(i, wl_shm_interface.name)) {
-		shm = wl_registry_bind(r, n, &wl_shm_interface, 1);
-	} else if (!strcmp(i, zwlr_layer_shell_v1_interface.name)) {
-		shell = wl_registry_bind(r, n, &zwlr_layer_shell_v1_interface, 1);
-	} else if (!strcmp(i, wl_seat_interface.name)) {
-		seat = wl_registry_bind(r, n, &wl_seat_interface, 1);
-		wl_seat_add_listener(seat, &seatl, NULL);
-	} else if (!strcmp(i, wl_output_interface.name)) {
-		if (outputcount < 16) {
-			outputnames[outputcount] = n;
-			outputcount++;
-			createsurface();
-		}
+	st = d;
+	if (strcmp(i, wl_compositor_interface.name) == 0) {
+		st->comp = wl_registry_bind(r, n, &wl_compositor_interface, 1);
+	} else if (strcmp(i, wl_shm_interface.name) == 0) {
+		st->shm = wl_registry_bind(r, n, &wl_shm_interface, 1);
+	} else if (strcmp(i, zwlr_layer_shell_v1_interface.name) == 0) {
+		st->shell = wl_registry_bind(r, n, &zwlr_layer_shell_v1_interface, 1);
+	} else if (st->autohide && strcmp(i, wl_seat_interface.name) == 0) {
+		st->seat = wl_registry_bind(r, n, &wl_seat_interface, 1);
+		if (st->seat)
+			wl_seat_add_listener(st->seat, &seatl, st);
+	} else if (strcmp(i, wl_output_interface.name) == 0 && st->outputcount < (int)ARRAY_LEN(st->outputnames)) {
+		st->outputnames[st->outputcount] = n;
+		st->outputcount++;
+		createsurface(st);
 	}
 }
 
 static void
 regremove(void *d, struct wl_registry *r, uint32_t n)
 {
+	struct state *st;
 	int i;
 
-	(void)d;
 	(void)r;
-	for (i = 0; i < outputcount; i++) {
-		if (outputnames[i] == n) {
-			outputcount--;
-			outputnames[i] = outputnames[outputcount];
+	st = d;
+	for (i = 0; i < st->outputcount; i++) {
+		if (st->outputnames[i] == n) {
+			st->outputcount--;
+			st->outputnames[i] = st->outputnames[st->outputcount];
 			break;
 		}
 	}
-	if (!outputcount && ls)
-		destroysurface();
+	if (!st->outputcount && st->ls)
+		destroysurface(st);
 }
 
 static void
-cleanup(void)
+cleanup(struct state *st)
 {
-	destroysurface();
-	pulsedisconnect();
-	if (timerfd >= 0)
-		close(timerfd);
-	if (netlinkfd >= 0)
-		close(netlinkfd);
-	if (buf)
-		wl_buffer_destroy(buf);
-	if (pixeldata)
-		munmap(pixeldata, (size_t)BAR_WIDTH * BAR_HEIGHT * sizeof(*pixeldata));
-	if (ptr)
-		wl_pointer_destroy(ptr);
-	if (seat)
-		wl_seat_destroy(seat);
-	if (reg)
-		wl_registry_destroy(reg);
-	if (shm)
-		wl_shm_destroy(shm);
-	if (comp)
-		wl_compositor_destroy(comp);
-	if (shell)
-		zwlr_layer_shell_v1_destroy(shell);
-	if (dpy)
-		wl_display_disconnect(dpy);
+	destroysurface(st);
+	pulsedisconnect(st);
+	if (st->timerfd >= 0)
+		close(st->timerfd);
+	if (st->netlinkfd >= 0)
+		close(st->netlinkfd);
+	if (st->buf)
+		wl_buffer_destroy(st->buf);
+	if (st->pixeldata)
+		munmap(st->pixeldata, (size_t)BAR_WIDTH * BAR_HEIGHT * sizeof(*st->pixeldata));
+	if (st->ptr)
+		wl_pointer_destroy(st->ptr);
+	if (st->seat)
+		wl_seat_destroy(st->seat);
+	if (st->reg)
+		wl_registry_destroy(st->reg);
+	if (st->shm)
+		wl_shm_destroy(st->shm);
+	if (st->comp)
+		wl_compositor_destroy(st->comp);
+	if (st->shell)
+		zwlr_layer_shell_v1_destroy(st->shell);
+	if (st->dpy)
+		wl_display_disconnect(st->dpy);
 }
 
 static void
-setup(void)
+initshm(struct state *st)
+{
+	struct wl_shm_pool *pool;
+	size_t sz;
+	int fd;
+
+	sz = (size_t)BAR_WIDTH * BAR_HEIGHT * sizeof(*st->pixeldata);
+	if ((fd = memfd_create("bar", MFD_CLOEXEC)) < 0)
+		err(1, "memfd_create");
+	if (ftruncate(fd, (off_t)sz) < 0)
+		err(1, "ftruncate");
+	st->pixeldata = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (st->pixeldata == MAP_FAILED)
+		err(1, "mmap");
+	if (!(pool = wl_shm_create_pool(st->shm, fd, (int32_t)sz)))
+		errx(1, "cannot create wayland shm pool");
+	st->buf = wl_shm_pool_create_buffer(pool, 0, BAR_WIDTH, BAR_HEIGHT, BAR_WIDTH * 4, WL_SHM_FORMAT_ARGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	if (!st->buf)
+		errx(1, "cannot create wayland shm buffer");
+}
+
+static void
+setup(struct state *st)
 {
 	static const struct wl_registry_listener regl = {
 		.global = regglob,
 		.global_remove = regremove
 	};
 	struct sockaddr_nl sa;
-	struct wl_shm_pool *pool;
-	size_t sz;
-	int fd;
 
 	signal(SIGINT, sighandler);
 	signal(SIGTERM, sighandler);
 
-	if ((timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) < 0)
+	if ((st->timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) < 0)
 		err(1, "timerfd_create");
 
 	memset(&sa, 0, sizeof(sa));
 	sa.nl_family = AF_NETLINK;
 	sa.nl_groups = 1;
-
-	if ((netlinkfd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT)) >= 0) {
-		if (bind(netlinkfd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-			close(netlinkfd);
-			netlinkfd = -1;
+	if ((st->netlinkfd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT)) >= 0) {
+		if (bind(st->netlinkfd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+			close(st->netlinkfd);
+			st->netlinkfd = -1;
 		}
 	}
 
-	if (!(dpy = wl_display_connect(NULL)))
+	if (!(st->dpy = wl_display_connect(NULL)))
 		errx(1, "cannot connect to wayland display");
-
-	if (!(reg = wl_display_get_registry(dpy)))
+	if (!(st->reg = wl_display_get_registry(st->dpy)))
 		errx(1, "cannot get wayland registry");
-	wl_registry_add_listener(reg, &regl, NULL);
-	wl_display_roundtrip(dpy);
-	if (!comp || !shm || !shell)
+	wl_registry_add_listener(st->reg, &regl, st);
+	wl_display_roundtrip(st->dpy);
+	if (!st->comp || !st->shm || !st->shell)
 		errx(1, "missing wayland globals");
 
-	sz = (size_t)BAR_WIDTH * BAR_HEIGHT * sizeof(*pixeldata);
-	if ((fd = memfd_create("bar", MFD_CLOEXEC)) < 0)
-		err(1, "memfd_create");
+	initshm(st);
+	createsurface(st);
+	wl_display_roundtrip(st->dpy);
 
-	if (ftruncate(fd, sz) < 0)
-		err(1, "ftruncate");
-	pixeldata = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (pixeldata == MAP_FAILED)
-		err(1, "mmap");
-
-	pool = wl_shm_create_pool(shm, fd, sz);
-	buf = wl_shm_pool_create_buffer(pool, 0, BAR_WIDTH, BAR_HEIGHT, BAR_WIDTH * 4, WL_SHM_FORMAT_ARGB8888);
-	wl_shm_pool_destroy(pool);
-	close(fd);
-
-	createsurface();
-	wl_display_roundtrip(dpy);
-
-	armtimer(visible);
-	updatestatus();
+	armtimer(st->timerfd, st->visible);
+	updatestatus(st);
 }
 
 static int
-parsecorner(const char *s)
+dispatchwayland(struct state *st, short revents)
 {
-	int i;
-
-	for (i = 0; i < 4; i++) {
-		if (!strcmp(s, corners[i]) || (s[0] == '0' + i && !s[1]))
-			return i;
-	}
-	errx(1, "invalid corner: %s", s);
-}
-
-static void
-parseargs(int argc, char *argv[])
-{
-	int opt;
-
-	while ((opt = getopt(argc, argv, "c:hnv")) >= 0) {
-		switch (opt) {
-		case 'c':
-			selectedcorner = parsecorner(optarg);
-			break;
-		case 'h':
-			usage();
-			break;
-		case 'n':
-			optautohide = 0;
-			visible = 1;
-			break;
-		case 'v':
-			puts("bar-" VERSION);
-			exit(0);
-		default:
-			usage();
-		}
-	}
-	if (optind < argc)
-		usage();
+	if (!(revents & (POLLIN | POLLERR | POLLHUP)))
+		wl_display_cancel_read(st->dpy);
+	else if (wl_display_read_events(st->dpy) < 0)
+		return -1;
+	if (wl_display_dispatch_pending(st->dpy) < 0)
+		return -1;
+	return 0;
 }
 
 static int
-handleevents(struct pollfd *pfds)
+handleevents(struct state *st, const struct pollfd *pfds)
 {
-	ssize_t n;
 	uint64_t exp;
 	char nlk[512];
+	ssize_t n;
 	int dirty;
 
 	dirty = 0;
 	if (pfds[1].revents & POLLIN) {
-		while ((n = read(timerfd, &exp, sizeof(exp))) < 0 && errno == EINTR)
+		while ((n = read(st->timerfd, &exp, sizeof(exp))) < 0 && errno == EINTR)
 			continue;
 		if (n > 0)
-			dirty |= updateclock();
-		if (pulsefd < 0)
-			dirty |= updatevolume();
+			dirty |= updateclock(&st->cur);
+		if (st->pulsefd < 0)
+			dirty |= updatevolume(st);
 	}
 	if (pfds[2].revents & POLLIN) {
-		while (recv(netlinkfd, nlk, sizeof(nlk), 0) > 0)
+		while (recv(st->netlinkfd, nlk, sizeof(nlk), 0) > 0)
 			continue;
-		dirty |= updatesysfs();
+		dirty |= updatesysfs(&st->cur);
 	}
 	if (pfds[3].revents & (POLLERR | POLLHUP))
-		pulsedisconnect();
+		pulsedisconnect(st);
 	else if (pfds[3].revents & POLLIN)
-		dirty |= updatevolume();
+		dirty |= updatevolume(st);
 	return dirty;
 }
 
-int
-main(int argc, char *argv[])
+static int
+step(struct state *st, struct pollfd *pfds)
+{
+	int dirty;
+
+	createsurface(st);
+	pfds[3].fd = st->pulsefd;
+	while (wl_display_prepare_read(st->dpy) < 0)
+		wl_display_dispatch_pending(st->dpy);
+	wl_display_flush(st->dpy);
+	if (poll(pfds, 4, -1) < 0) {
+		wl_display_cancel_read(st->dpy);
+		return errno == EINTR ? 0 : -1;
+	}
+	if (dispatchwayland(st, pfds[0].revents) < 0)
+		return -1;
+	dirty = handleevents(st, pfds);
+	if (dirty && st->visible)
+		draw(st);
+	return 0;
+}
+
+static void
+run(struct state *st)
 {
 	struct pollfd pfds[4];
 	int i;
-
-	argv0 = argv[0];
-	selectedcorner = CORNER;
-	optautohide = AUTOHIDE;
-	visible = !optautohide;
-	parseargs(argc, argv);
-
-	setup();
 
 	for (i = 0; i < 4; i++) {
 		pfds[i].fd = -1;
 		pfds[i].events = POLLIN;
 		pfds[i].revents = 0;
 	}
-	pfds[0].fd = wl_display_get_fd(dpy);
-	pfds[1].fd = timerfd;
-	pfds[2].fd = netlinkfd;
+	pfds[0].fd = wl_display_get_fd(st->dpy);
+	pfds[1].fd = st->timerfd;
+	pfds[2].fd = st->netlinkfd;
 
 	while (running) {
-		createsurface();
-		pfds[3].fd = pulsefd;
-
-		while (wl_display_prepare_read(dpy) < 0)
-			wl_display_dispatch_pending(dpy);
-		wl_display_flush(dpy);
-
-		if (poll(pfds, 4, -1) < 0) {
-			wl_display_cancel_read(dpy);
-			running &= (errno == EINTR);
-			continue;
-		}
-		if (!(pfds[0].revents & (POLLIN | POLLERR | POLLHUP)))
-			wl_display_cancel_read(dpy);
-		else if (wl_display_read_events(dpy) < 0)
+		if (step(st, pfds) < 0)
 			break;
-		if (wl_display_dispatch_pending(dpy) < 0)
-			break;
-
-		if (handleevents(pfds) && visible)
-			draw();
 	}
+}
 
-	cleanup();
+int
+main(int argc, char *argv[])
+{
+	struct state st;
+	int opt;
+
+	memset(&st, 0, sizeof(st));
+	st.cur.bright = -1;
+	st.cur.vol = -1;
+	st.cur.bat = -1;
+	st.cur.mute = -1;
+	st.cur.chg = -1;
+	st.timerfd = -1;
+	st.netlinkfd = -1;
+	st.pulsefd = -1;
+	st.corner = CORNER;
+	st.autohide = AUTOHIDE;
+	st.visible = !st.autohide;
+
+	while ((opt = getopt(argc, argv, "c:hnv")) >= 0) {
+		switch (opt) {
+		case 'c':
+			st.corner = parsecorner(optarg);
+			break;
+		case 'h':
+			usage();
+			break;
+		case 'n':
+			st.autohide = 0;
+			st.visible = 1;
+			break;
+		case 'v':
+			puts("bar-" VERSION);
+			return 0;
+		default:
+			usage();
+		}
+	}
+	if (optind < argc)
+		usage();
+
+	setup(&st);
+	run(&st);
+	cleanup(&st);
 	return 0;
 }
