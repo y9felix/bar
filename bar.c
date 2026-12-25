@@ -193,7 +193,7 @@ static volatile sig_atomic_t running = 1;
 static void
 usage(void)
 {
-	fprintf(stderr,  "usage: %s [-hnv] [-c corner]\n",  program_invocation_short_name);
+	fprintf(stderr, "usage: %s [-hnv] [-c corner]\n", program_invocation_short_name);
 	exit(1);
 }
 
@@ -210,7 +210,7 @@ parsecorner(const char *s)
 	size_t i;
 
 	for (i = 0; i < ARRAY_LEN(corners); i++) {
-		if (strcmp(s,  corners[i].name) == 0 || (s[0] == (char)('0' + i) && s[1] == '\0'))
+		if (strcmp(s, corners[i].name) == 0 || (s[0] == (char)('0' + i) && s[1] == '\0'))
 			return (int)i;
 	}
 	errx(1, "invalid corner: %s", s);
@@ -787,7 +787,7 @@ updatevolume(struct state *st)
 
 	mute = 0;
 	v = -1;
-	for (vidx = 0; vidx < len - 10; vidx++) {
+	for (vidx = 0; vidx + 6 < len; vidx++) {
 		if (resp[vidx] != 'v')
 			continue;
 		chans = resp[vidx + 1];
@@ -1101,10 +1101,17 @@ setup(struct state *st)
 		.global = regglob,
 		.global_remove = regremove
 	};
+	struct sigaction act;
 	struct sockaddr_nl sa;
 
-	signal(SIGINT, sighandler);
-	signal(SIGTERM, sighandler);
+	memset(&act, 0, sizeof(act));
+	sigemptyset(&act.sa_mask);
+	act.sa_handler = sighandler;
+	act.sa_flags = 0;
+	if (sigaction(SIGINT, &act, NULL) < 0)
+		err(1, "sigaction");
+	if (sigaction(SIGTERM, &act, NULL) < 0)
+		err(1, "sigaction");
 
 	if ((st->timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) < 0)
 		err(1, "timerfd_create");
@@ -1184,9 +1191,14 @@ step(struct state *st, struct pollfd *pfds)
 
 	createsurface(st);
 	pfds[3].fd = st->pulsefd;
-	while (wl_display_prepare_read(st->dpy) < 0)
-		wl_display_dispatch_pending(st->dpy);
-	wl_display_flush(st->dpy);
+	while (wl_display_prepare_read(st->dpy) < 0) {
+		if (wl_display_dispatch_pending(st->dpy) < 0)
+			return -1;
+	}
+	if (wl_display_flush(st->dpy) < 0 && errno != EAGAIN) {
+		wl_display_cancel_read(st->dpy);
+		return -1;
+	}
 	if (poll(pfds, 4, -1) < 0) {
 		wl_display_cancel_read(st->dpy);
 		return errno == EINTR ? 0 : -1;
